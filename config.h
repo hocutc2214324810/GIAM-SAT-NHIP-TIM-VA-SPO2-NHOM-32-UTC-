@@ -45,12 +45,28 @@ static const WifiCred WIFI_LIST[] = {
 #define DEF_SPO2_LOW   94
 #define ALARM_HOLD_S   3     // vượt ngưỡng liên tục bao nhiêu giây thì mới báo động
 
-// ---------- 6. Hệ số SpO2 = a + b·R (cập nhật từ khối hồi quy trên web) ----------
-#define DEF_COEF_A     110.0f
-#define DEF_COEF_B     -25.0f
+// ---------- 6. Hệ số SpO2 = a·R + b (hiệu chuẩn bằng hồi quy tuyến tính với máy đo chuẩn) ----------
+// R = tỉ số (AC_red/DC_red)/(AC_ir/DC_ir), hiện trên web ở dòng "Tỉ số R".
+// a = hệ số góc (âm: R tăng thì SpO2 giảm), b = hệ số chặn.
+// Dùng khi SPO2_MODE = 1 (mục 9). Sửa ở đây rồi nạp lại code là có hiệu lực.
+#define DEF_COEF_A     -25.0f   // hệ số góc a
+#define DEF_COEF_B     110.0f   // hệ số chặn b
 
 // ---------- 7. Màn hình OLED (nối chung I2C với MAX30102: SDA 21, SCL 22) ----------
 #define USE_OLED      1      // 1 = có OLED, 0 = không dùng
 #define OLED_SH1106   0      // 0 = chip SSD1306 (màn 0.96" phổ biến), 1 = chip SH1106 (màn 1.3")
 #define OLED_HEIGHT   64     // 64 = màn 128x64, 32 = màn 128x32
 #define OLED_ADDR     0x3C   // nếu không lên hình thử 0x3D
+
+// ---------- 8. Hiển thị BPM (chống số nhảy liên tục) ----------
+// Vài giây đầu số BPM chạy theo giá trị đo, sau đó GIỮ NGUYÊN.
+// Chỉ đổi khi nhịp tim thật sự thay đổi: lệch >= BPM_HOLD_BAND liên tục BPM_HOLD_S giây.
+// Muốn khóa hẳn đến khi bỏ tay ra: đặt BPM_HOLD_BAND 255 (khi đó còi báo nhịp cao/thấp sẽ không phản ứng nếu nhịp đổi giữa chừng).
+#define BPM_SETTLE_S   3     // giây
+#define BPM_HOLD_BAND  5     // BPM
+#define BPM_HOLD_S     5     // giây
+
+// ---------- 9. Cách tính SpO2 hiển thị ----------
+// 0 = thuật toán Maxim (bảng tra có sẵn): với module MAX30102 thường báo 99–100 % gần như cố định
+// 1 = công thức hiệu chuẩn SpO2 = a·R + b (mục 6) -> đổi theo tín hiệu thật, chỉnh được bằng hiệu chuẩn
+#define SPO2_MODE      1

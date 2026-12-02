@@ -728,7 +728,7 @@ function sendCmd(obj) {
 // =====================================================================
 const record = [];                 // sóng thô 60 s gần nhất
 const logLines = [];
-const LOG_HEAD = 'Date;Time;BPM;SpO2;Alarm';
+const LOG_HEAD = 'Date;Time;BPM;SpO2;R;Alarm';      // R = tỉ số dùng hiệu chuẩn SpO2 = a·R + b
 
 function onText(txt) {
   let m; try { m = JSON.parse(txt); } catch (e) { return; }
@@ -820,7 +820,7 @@ function refreshUI() {
 function addLog(alarmEvent) {
   const now = Date.now(), t = fmtDate(dayKey(new Date(now))) + ';' + fmtHM(now, true);
   const why = [1, 2, 4].filter(b => S.why & b).map(b => WHY_TEXT[b]).join(' + ');
-  logLines.push(`${t};${S.bpm || '--'};${S.spo2 >= 0 ? fmtSpo2(S.spo2) : '--'};${S.al ? (alarmEvent ? '!!! ' : '') + why : ''}`);
+  logLines.push(`${t};${S.bpm || '--'};${S.spo2 >= 0 ? fmtSpo2(S.spo2) : '--'};${S.r > 0 ? S.r.toFixed(3) : '--'};${S.al ? (alarmEvent ? '!!! ' : '') + why : ''}`);
   if (logLines.length > 3600) logLines.shift();
   const ta = $('log'); ta.value = LOG_HEAD + '\n' + logLines.join('\n'); ta.scrollTop = ta.scrollHeight;
 }
@@ -964,7 +964,7 @@ cvT.addEventListener('touchend', () => setTimeout(() => { hist.hoverX = null; dr
 $('btnHistCsv').onclick = () => {
   const { dk, data } = histView();
   if (!data.length) { alert('Ngày ' + fmtDate(dk) + ' chưa có dữ liệu đo.'); return; }
-  download(`lich_su_do_${dk}.csv`, whoLine(';') + 'Date;Time;BPM;SpO2\n' + data.map(p => `${fmtDate(dk)};${fmtHM(p[0], true)};${p[1]};${p[2]}`).join('\n'));
+  download(`lich_su_do_${dk}.csv`, whoLine(',') + 'Date,Time,BPM,SpO2\n' + data.map(p => `${fmtDate(dk)},${fmtHM(p[0], true)},${p[1]},${p[2]}`).join('\n'));
 };
 $('btnHistClear').onclick = () => {
   const dk = $('histDate').value || hist.today;
@@ -972,7 +972,8 @@ $('btnHistClear').onclick = () => {
   if (S.mode === 'demo') { hist.demoData = []; histRequest(dk); return; }
   if (sendCmd({ cmd: 'histdel', d: dk })) setTimeout(() => histRequest(dk), 500);
 };
-$('btnLog').onclick = () => download('data_log.csv', whoLine(';') + LOG_HEAD + '\n' + logLines.join('\n'));
+// File CSV: dấu phẩy ngăn cột, dấu chấm thập phân -> Excel mở là chia cột đúng, không cần Text to Columns
+$('btnLog').onclick = () => download('data_log.csv', whoLine(',') + (LOG_HEAD + '\n' + logLines.join('\n')).replace(/;/g, ','));
 $('btnCsv').onclick = () => { const t0 = record.length ? record[0][0] : 0; download('song_tho_ir_red.csv', whoLine(',') + 'time_ms,ir,red\n' + record.map(r => `${(r[0] - t0).toFixed(0)},${r[1]},${r[2]}`).join('\n')); };
 
 // =====================================================================

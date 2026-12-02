@@ -96,8 +96,12 @@ struct BeatDetector {
 
     bool beat = false;
     uint32_t since = n - lastPeak;
+    // Thời gian trơ: >= 0.30 s và >= 50 % chu kỳ trước, nhưng KHÔNG quá 0.45 s.
+    // (Nếu không giới hạn: lỡ bỏ sót 1 nhịp -> chu kỳ trước bị gấp đôi -> thời gian trơ = đúng 1 chu kỳ thật
+    //  -> nhịp thật nào cũng bị coi là "quá sớm" -> BPM kẹt ở 1/2 giá trị thật, vd 48 thay vì 95.)
     uint32_t refr  = (uint32_t)(0.30f * fs);
     if (lastInterval / 2 > refr) refr = lastInterval / 2;
+    if (refr > (uint32_t)(0.45f * fs)) refr = (uint32_t)(0.45f * fs);
     if (y1 < trough) trough = y1;
     // Đỉnh = điểm cực đại cục bộ, nhô cao hơn đáy trước nó >= 50 % độ nhô trung bình
     // (dùng độ nhô thay cho biên độ tuyệt đối -> không bị ảnh hưởng khi nền trôi lên xuống theo nhịp thở)

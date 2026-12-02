@@ -47,6 +47,7 @@
 
 // ---- Khai báo trước các hàm (để biên dịch như file C++ chuẩn trên PlatformIO) ----
 int bpmOut();
+int bpmMedian();
 float spo2Out();
 void startBeep();
 void resetBPM();
@@ -99,7 +100,7 @@ String T_DATA, T_CFG, T_CMD, T_STATUS, T_HIST;    // các topic MQTT
 
 // ---------------- Cấu hình (lưu trong flash, sửa được từ web) ----------------
 struct Config {
-  float a, b;                 // SpO2 hồi quy = a + b·R
+  float a, b;                 // SpO2 hồi quy = a·R + b  (a: hệ số góc, b: hệ số chặn)
   int   bpmLo, bpmHi, spo2Lo; // ngưỡng cảnh báo
   bool  buzz;                 // bật còi
   bool  beatBeep;             // bíp ngắn theo mỗi nhịp tim
@@ -124,6 +125,22 @@ const byte  RATE_SIZE       = 10;      // trung bình 10 nhịp gần nhất
 const float BPM_MAX_JUMP    = 15.0f;   // lệch quá 15 BPM so với trung bình -> bỏ qua
 const byte  BPM_MAX_REJECTS = 5;       // bỏ tối đa 5 nhịp liên tiếp rồi chấp nhận lại
 const unsigned long BPM_SHOW_STEP_MS = 1000;
+// ---- Hiển thị BPM: chạy số vài giây đầu, sau đó GIỮ ỔN ĐỊNH (chỉnh trong config.h) ----
+#ifndef BPM_SETTLE_S
+#define BPM_SETTLE_S   3     // số giây đầu (kể từ khi có BPM) cho phép số chạy theo giá trị đo
+#endif
+#ifndef BPM_HOLD_BAND
+#define BPM_HOLD_BAND  5     // sau đó chỉ đổi số khi giá trị đo lệch >= 5 BPM ...
+#endif
+#ifndef BPM_HOLD_S
+#define BPM_HOLD_S     5     // ... liên tục 5 giây (tức nhịp tim thật sự thay đổi)
+#endif
+#ifndef SPO2_MODE
+#define SPO2_MODE      0     // 0 = SpO2 theo thuật toán Maxim, 1 = theo công thức a·R + b (chỉnh trong config.h)
+#endif
+int   bpmSettleLeft = BPM_SETTLE_S, bpmDiffSec = 0;
+bool  bpmLocked = false;
+float bpmRej[BPM_MAX_REJECTS];         // các nhịp bị loại liên tiếp (để nhận ra nhịp tim thật đã đổi)
 byte rates[RATE_SIZE] = {0};
 byte rateSpot = 0, validRateCount = 0, bpmRejects = 0;
 unsigned long sampleCount = 0, lastBeatSample = 0, lastShownUpdate = 0;
@@ -185,6 +202,16 @@ void resetBPM() {
   lastBeatSample = 0; beatAvg = 0; beatShown = 0; bpmRejects = 0;
   haveValidBPM = false; rateSpot = 0; validRateCount = 0;
   for (byte i = 0; i < RATE_SIZE; i++) rates[i] = 0;
+  bpmSettleLeft = BPM_SETTLE_S; bpmDiffSec = 0; bpmLocked = false;
+}
+
+// Trung vị các nhịp đã lưu: không bị 1–2 nhịp lệch (cử động, sai số lấy mẫu) kéo lệch như trung bình cộng
+int bpmMedian() {
+  byte n = validRateCount, t[RATE_SIZE];
+  if (n == 0) return 0;
+  for (byte i = 0; i < n; i++) t[i] = rates[i];
+  for (byte i = 1; i < n; i++) { byte k = t[i]; int j = i - 1; while (j >= 0 && t[j] > k) { t[j + 1] = t[j]; j--; } t[j + 1] = k; }
+  return (n % 2) ? t[n / 2] : (t[n / 2 - 1] + t[n / 2] + 1) / 2;
 }
 
 void resetMeasurements() {
@@ -218,7 +245,8 @@ void addValidSpO2(int value) {
 void runSpO2() {
   maxim_heart_rate_and_oxygen_saturation(irBuffer, SPO2_BUFFER_SIZE, redBuffer,
                                          &rawSpO2, &validSpO2, &algorithmHeartRate, &validAlgorithmHeartRate);
-  if (validSpO2 == 1) addValidSpO2((int)rawSpO2);
+  // SPO2_MODE 0: hiển thị SpO2 của Maxim. SPO2_MODE 1: Maxim chỉ in ra Serial để so sánh
+  if (validSpO2 == 1 && SPO2_MODE == 0) addValidSpO2((int)rawSpO2);
 }
 
 // 1 mẫu SpO2 đã về 25 Hz, buffer trượt 100 mẫu
@@ -279,17 +307,34 @@ void processSample(uint32_t ir, uint32_t red) {
         float bpm = 60.0f * SAMPLE_RATE_HZ / (float)deltaSamples;
         bool inRange = (bpm >= 40.0f && bpm <= 200.0f);
         bool outlier = inRange && validRateCount >= 3 && fabsf(bpm - (float)beatAvg) > BPM_MAX_JUMP;
-        if (outlier && ++bpmRejects < BPM_MAX_REJECTS) {
-          Serial.printf("BPM outlier ignored: %.1f\n", bpm);
+        if (outlier) {
+          bpmRej[bpmRejects++] = bpm;
+          if (bpmRejects < BPM_MAX_REJECTS) {
+            Serial.printf("BPM outlier ignored: %.1f\n", bpm);
+          } else {
+            // Đã loại 5 nhịp liên tiếp. Nếu 5 nhịp đó GẦN NHAU (lệch <= 10 BPM) -> nhịp tim thật đã đổi -> học lại.
+            // Nếu chúng lộn xộn -> chỉ là nhiễu do cử động -> giữ nguyên giá trị cũ.
+            float lo = bpmRej[0], hi = bpmRej[0];
+            for (byte i = 1; i < BPM_MAX_REJECTS; i++) { lo = fminf(lo, bpmRej[i]); hi = fmaxf(hi, bpmRej[i]); }
+            bpmRejects = 0;
+            if (hi - lo <= 10.0f) {
+              validRateCount = 0; rateSpot = 0;
+              for (byte i = 0; i < BPM_MAX_REJECTS; i++) {
+                rates[rateSpot] = (byte)(bpmRej[i] + 0.5f);
+                rateSpot = (rateSpot + 1) % RATE_SIZE; validRateCount++;
+              }
+              beatAvg = bpmMedian();
+              Serial.printf("BPM doi that -> hoc lai: %d\n", beatAvg);
+            } else {
+              Serial.println("BPM: 5 nhip nhieu lien tiep -> giu gia tri cu");
+            }
+          }
         } else if (inRange) {
-          if (outlier) { validRateCount = 0; rateSpot = 0; }   // nhịp thật đã đổi -> học lại
           bpmRejects = 0;
           rates[rateSpot] = (byte)(bpm + 0.5f);
           rateSpot = (rateSpot + 1) % RATE_SIZE;
           if (validRateCount < RATE_SIZE) validRateCount++;
-          int total = 0;
-          for (byte i = 0; i < validRateCount; i++) total += rates[i];
-          beatAvg = total / validRateCount;
+          beatAvg = bpmMedian();
           haveValidBPM = true;
         }
       }
@@ -454,8 +499,10 @@ void histStep() {
 // =====================================================================
 void loadConfig() {
   prefs.begin("hm", true);
-  cfg.a        = prefs.getFloat("a", DEF_COEF_A);
-  cfg.b        = prefs.getFloat("b", DEF_COEF_B);
+  // Hệ số SpO2 = a·R + b luôn lấy từ config.h (sửa config.h rồi nạp lại là có hiệu lực ngay,
+  // không bị giá trị cũ đã lưu trong flash đè lên)
+  cfg.a        = DEF_COEF_A;
+  cfg.b        = DEF_COEF_B;
   cfg.bpmLo    = prefs.getInt("bpmLo", DEF_BPM_LOW);
   cfg.bpmHi    = prefs.getInt("bpmHi", DEF_BPM_HIGH);
   cfg.spo2Lo   = prefs.getInt("spo2Lo", DEF_SPO2_LOW);
@@ -606,19 +653,32 @@ void sendData() {
 
 // ---------------- Mỗi giây: BPM hiển thị, R, SpO2 hồi quy, báo động ----------------
 void everySecond() {
-  // Số BPM hiển thị đuổi theo giá trị trung bình: lệch nhiều thì nhảy nửa khoảng cách, lệch ít thì nhích 1
-  if (!haveValidBPM)            beatShown = 0;
-  else if (beatShown == 0)      beatShown = beatAvg;
-  else {
-    int d = beatAvg - beatShown;
-    if (abs(d) > 4) beatShown += d / 2;
-    else if (d > 0) beatShown++;
-    else if (d < 0) beatShown--;
+  // Số BPM hiển thị:
+  //  - BPM_SETTLE_S giây đầu: chạy theo giá trị đo (đang ổn định)
+  //  - Sau đó KHÓA: giữ nguyên, không nhích ±1 theo dao động tự nhiên giữa các nhịp.
+  //    Chỉ đổi khi giá trị đo lệch >= BPM_HOLD_BAND liên tục BPM_HOLD_S giây (nhịp tim thật sự thay đổi)
+  if (!haveValidBPM) {
+    beatShown = 0;
+  } else if (!bpmLocked) {
+    beatShown = beatAvg;
+    if (bpmSettleLeft > 0) bpmSettleLeft--;
+    if (bpmSettleLeft == 0 && validRateCount >= 4) {         // cần ít nhất 4 nhịp mới khóa
+      bpmLocked = true; bpmDiffSec = 0;
+      Serial.printf("BPM on dinh, khoa hien thi: %d\n", beatShown);
+    }
+  } else if (abs(beatAvg - beatShown) >= BPM_HOLD_BAND) {
+    if (++bpmDiffSec >= BPM_HOLD_S) { beatShown = beatAvg; bpmDiffSec = 0; }
+  } else {
+    bpmDiffSec = 0;
   }
 
   // Tỉ số R + SpO2 theo hồi quy tuyến tính (tham khảo)
   rNow = fingerPresent ? computeR() : -1;
-  spo2Lin = (rNow > 0.2f && rNow < 2.0f) ? constrain(cfg.a + cfg.b * rNow, 0.0f, 100.0f) : -1;
+  spo2Lin = (rNow > 0.2f && rNow < 2.0f) ? constrain(cfg.a * rNow + cfg.b, 0.0f, 100.0f) : -1;   // SpO2 = a·R + b
+#if SPO2_MODE == 1
+  // SpO2 hiển thị = a·R + b (trung bình 5 giây, bỏ giá trị nhảy > 4 % – dùng chung bộ lọc với Maxim)
+  if (spo2Lin > 0) addValidSpO2((int)(spo2Lin + 0.5f));
+#endif
 
   // Báo động: dùng BPM + SpO2 (Maxim) đang hiển thị
   int b = bpmOut(); float s = spo2Out();
@@ -641,8 +701,9 @@ void everySecond() {
 
   histTick();                                    // ghi lịch sử đo
 
-  Serial.printf("IR=%lu, Red=%lu, BPM=%d (avg %d), SpO2=%.0f, R=%.3f, SpO2_hoiquy=%.1f%s\n",
-                (unsigned long)lastIR, (unsigned long)lastRed, b, beatAvg, s, rNow, spo2Lin, alarmOn ? "  [CANH BAO]" : "");
+  Serial.printf("IR=%lu, Red=%lu, BPM=%d (avg %d), SpO2=%.0f, R=%.3f, SpO2_hoiquy=%.1f, SpO2_Maxim=%d%s\n",
+                (unsigned long)lastIR, (unsigned long)lastRed, b, beatAvg, s, rNow, spo2Lin,
+                validSpO2 == 1 ? (int)rawSpO2 : -1, alarmOn ? "  [CANH BAO]" : "");
 }
 
 // ---------------- Còi ----------------
